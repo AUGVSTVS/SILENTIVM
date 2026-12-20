@@ -4,9 +4,9 @@
 
 <h1 align="center">SILENTIVM</h1>
 
-<p align="center">Automatic raid audio control for Escape from Tarkov. By AVGVSTVS.</p>
+<p align="center">Automatic raid and match audio control for Escape from Tarkov and Escape from Tarkov: Arena. By AVGVSTVS.</p>
 
-SILENTIVM sits in your system tray and watches for Tarkov raids. When a raid starts, your browser or music app goes quiet. When the raid ends, by extract, death, or leaving the raid, your audio comes back exactly the way it was. No more alt tabbing to mute YouTube or Spotify before the shooting starts.
+SILENTIVM sits in your system tray and watches for Tarkov raids and Arena matches. When a raid starts, your browser or music app goes quiet. When the raid or match ends, by extract, death, or leaving, your audio comes back exactly the way it was. No more alt tabbing to mute YouTube or Spotify before the shooting starts.
 
 ## Why it is BattlEye safe
 
@@ -42,7 +42,7 @@ Chrome, Spotify, Edge, Firefox, Brave, and Opera GX are in the tray menu. Turn a
 2. Put it in its own folder, for example `C:\Tools\SILENTIVM`.
 3. Double click `SILENTIVM.exe`. The S icon appears in the system tray. Right click it for the menu.
 
-The Tarkov logs folder is found automatically for Steam installs (every Steam library on every drive) and for BSG Launcher installs. If your game lives somewhere unusual, set `logsPath` in `config.json` to the game's `Logs` folder.
+The logs folders for Escape from Tarkov and Escape from Tarkov: Arena are found automatically for Steam installs (every Steam library on every drive) and for BSG Launcher installs. If your game lives somewhere unusual, set `logsPath` in `config.json` to the game's `Logs` folder, or list several folders in `logDirs`.
 
 SILENTIVM starts with Windows by default. Turn that off from the tray menu with **Start with Windows**.
 
@@ -81,7 +81,8 @@ The tray icon dims while your audio is changed during a raid.
 
 | Setting | Meaning |
 | --- | --- |
-| `logsPath` | Custom Tarkov `Logs` folder. Leave empty to auto detect. |
+| `logsPath` | Custom `Logs` folder. Leave empty to auto detect. |
+| `logDirs` | Optional list of extra `Logs` folders, added to auto detection. |
 | `mode` | `fadeMute`, `fadePause`, `duck`, or `pause`. |
 | `duckPercent` | Volume kept in Duck Volume mode, from 0 to 100. |
 | `fadeMs` | Fade length in milliseconds. |
@@ -111,7 +112,8 @@ Before changing any audio, SILENTIVM saves the original state to `restore.state`
 
 * Raid start: Tarkov writes `|application|GameStarted:` to its application log when the raid begins.
 * Raid end: Tarkov writes `GC mode switched to Enabled` when you leave the raid. This line also shows up in the menu and hideout, so it only counts while a raid is open.
-* If Tarkov closes or restarts during a raid, the raid is treated as ended.
+* Arena writes `|application|GameStarted:` when a match begins, and writes `ApplicationState: Idle` or `ApplicationState: Matching` to its lifecycle log when the match ends. Those two lines only count while a match is open.
+* If the game closes or restarts during a raid or match, it is treated as ended.
 
 ## License
 

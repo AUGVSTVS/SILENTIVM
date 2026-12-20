@@ -22,8 +22,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Automatic raid audio control for Escape from Tarkov")]
 [assembly: AssemblyCompany("AVGVSTVS")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 AVGVSTVS")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace Silentivm
 {
@@ -62,6 +62,8 @@ namespace Silentivm
 
         // Custom Tarkov Logs folder. Empty means auto detect (Steam and BSG Launcher installs).
         public string logsPath = "";
+        // Optional extra Logs folders for Escape from Tarkov or Arena, added to auto detection.
+        public List<string> logDirs = new List<string>();
         // fadeMute, duck or pause.
         public string mode = ModeFadeMute;
         // Duck mode target volume, percent of the current volume.
@@ -100,6 +102,14 @@ namespace Silentivm
         {
             if (logsPath == null) logsPath = "";
             logsPath = logsPath.Trim().Trim('"');
+            var dirs = new List<string>();
+            foreach (var x in logDirs ?? new List<string>())
+            {
+                if (x == null) continue;
+                var t = x.Trim().Trim('"');
+                if (t.Length > 0 && !dirs.Contains(t, StringComparer.OrdinalIgnoreCase)) dirs.Add(t);
+            }
+            logDirs = dirs;
             mode = NormalizeMode(mode);
             if (duckPercent < 0) duckPercent = 0;
             if (duckPercent > 100) duckPercent = 100;
@@ -138,6 +148,7 @@ namespace Silentivm
             c.logsPath = logsPath; c.mode = mode; c.duckPercent = duckPercent; c.fadeMs = fadeMs;
             c.targets = new List<string>(targets); c.processes = new List<string>(processes);
             c.enabled = enabled; c.startWithWindows = startWithWindows;
+            c.logDirs = new List<string>(logDirs);
             return c;
         }
 
@@ -196,6 +207,9 @@ namespace Silentivm
                 c.processes = List(d, "processes", c.processes);
                 c.enabled = Bool(d, "enabled", c.enabled);
                 c.startWithWindows = Bool(d, "startWithWindows", c.startWithWindows);
+                c.logDirs = List(d, "logDirs", c.logDirs);
+                string one = Str(d, "logDir", "");
+                if (one.Length > 0) c.logDirs.Add(one);
                 c.Sanitize();
                 return c;
             }
@@ -232,6 +246,7 @@ namespace Silentivm
                 var sb = new StringBuilder();
                 sb.AppendLine("{");
                 sb.AppendLine("  \"logsPath\": " + Q(logsPath) + ",");
+                sb.AppendLine("  \"logDirs\": " + Arr(logDirs) + ",");
                 sb.AppendLine("  \"mode\": " + Q(mode) + ",");
                 sb.AppendLine("  \"duckPercent\": " + duckPercent.ToString(CultureInfo.InvariantCulture) + ",");
                 sb.AppendLine("  \"fadeMs\": " + fadeMs.ToString(CultureInfo.InvariantCulture) + ",");
@@ -807,7 +822,11 @@ namespace Silentivm
     {
         public string LogsRoot;
         public string CustomLogsPath = "";
-        string curFolder, curFile;
+        public string ProcessName = "EscapeFromTarkov";
+        public bool Arena;
+        string curFolder, curFile, lifeFile;
+        long lifeOffset;
+        string lifePartial = "";
         long offset;
         string partial = "";
         public bool InRaid { get; private set; }
@@ -917,7 +936,10 @@ namespace Silentivm
 
             // Steam libraries on every drive.
             foreach (var lib in SteamLibraries())
+            {
                 AddGameDir(cands, Path.Combine(lib, "steamapps", "common", "Escape from Tarkov"));
+                AddGameDir(cands, Path.Combine(lib, "steamapps", "common", "Escape from Tarkov Arena"));
+            }
 
             // Default BSG Launcher location on every fixed drive.
             try
@@ -926,6 +948,7 @@ namespace Silentivm
                 {
                     if (d.DriveType != DriveType.Fixed && d.DriveType != DriveType.Removable) continue;
                     AddGameDir(cands, Path.Combine(d.RootDirectory.FullName, "Battlestate Games", "Escape from Tarkov"));
+                    AddGameDir(cands, Path.Combine(d.RootDirectory.FullName, "Battlestate Games", "Escape from Tarkov Arena"));
                 }
             }
             catch { }
@@ -951,6 +974,49 @@ namespace Silentivm
             foreach (var c in cands) if (HasLogs(c)) return c;
             foreach (var c in cands) if (Directory.Exists(c)) return c;
             return null;
+        }
+
+        static bool IsLogsRoot(string c)
+        {
+            try
+            {
+                if (!Directory.Exists(c)) return false;
+                foreach (var d in Directory.GetDirectories(c, "log_*"))
+                    if (Directory.GetFiles(d, "*application*.log").Length > 0) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        // All Logs folders that contain game logs: Escape from Tarkov and Escape from Tarkov: Arena.
+        public static List<string> FindLogsRoots(string custom, List<string> extra)
+        {
+            var roots = new List<string>();
+            var customPaths = new List<string>();
+            if (!string.IsNullOrEmpty(custom)) customPaths.Add(custom);
+            if (extra != null) customPaths.AddRange(extra);
+            foreach (var cp in customPaths)
+            {
+                var c = new List<string>();
+                AddGameDir(c, Environment.ExpandEnvironmentVariables(cp));
+                bool found = false;
+                foreach (var x in c) if (IsLogsRoot(x)) { AddIfDir(roots, x); found = true; break; }
+                if (!found) Log.W("custom logs folder not found: " + cp);
+            }
+            foreach (var c in FindCandidates()) if (IsLogsRoot(c)) AddIfDir(roots, c);
+            return roots;
+        }
+
+        public static bool IsArenaRoot(string root)
+        {
+            try
+            {
+                if (root.IndexOf("Arena", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                foreach (var d in Directory.GetDirectories(root, "log_*"))
+                    if (Directory.GetFiles(d, "*lifecycle*.log").Length > 0) return true;
+            }
+            catch { }
+            return false;
         }
 
         static string Newest(IEnumerable<string> paths)
@@ -998,6 +1064,21 @@ namespace Silentivm
             return 0;
         }
 
+        // Arena does not write "GC mode switched to Enabled" when a match ends. Its lifecycle log writes
+        // "ApplicationState: Idle" when returning to the menu, or "ApplicationState: Matching" when queueing
+        // the next match right away. Both count as match end, only while a match is open.
+        int ClassifyLifecycle(string ln)
+        {
+            if (!Arena || ln.Length < 24 || !char.IsDigit(ln[0])) return 0;
+            if (InRaid && ln.IndexOf("|lifecycle|ApplicationState:", StringComparison.Ordinal) >= 0 &&
+                (ln.TrimEnd().EndsWith("ApplicationState: Idle", StringComparison.Ordinal) || ln.TrimEnd().EndsWith("ApplicationState: Matching", StringComparison.Ordinal)))
+            {
+                InRaid = false;
+                return -1;
+            }
+            return 0;
+        }
+
         static string Ts(string ln) { return ln.Length >= 23 ? ln.Substring(0, 23) : ln; }
 
         public void ResetRoot()
@@ -1033,6 +1114,7 @@ namespace Silentivm
                 // A new log folder means Tarkov was restarted, so any open raid is over.
                 if (!first && InRaid) { InRaid = false; Log.W("RAID END (new Tarkov log folder)"); if (live && OnRaidEnd != null) OnRaidEnd(); }
                 curFolder = folder; curFile = file;
+                lifeFile = null; lifeOffset = 0; lifePartial = "";
                 Log.W("watching " + file);
                 // Read the existing content to learn the current state.
                 long o = 0; string p = "";
@@ -1040,8 +1122,13 @@ namespace Silentivm
                 try { lines = ReadLines(file, ref o, ref p, true); } catch { return; }
                 offset = o; partial = p;
                 bool was = InRaid; InRaid = false;
-                foreach (var ln in lines) Classify(ln);
-                bool running = IsTarkovRunning();
+                var history = lines.Select(l => new KeyValuePair<string, bool>(l, false)).ToList();
+                if (Arena) history.AddRange(ReadLifecycle(true).Select(l => new KeyValuePair<string, bool>(l, true)));
+                foreach (var e in history.OrderBy(e => Ts(e.Key), StringComparer.Ordinal))
+                {
+                    if (e.Value) ClassifyLifecycle(e.Key); else Classify(e.Key);
+                }
+                bool running = IsGameRunning();
                 if (!running && InRaid) InRaid = false;
                 if (live && InRaid && !was) { Log.W("RAID START (already in raid when attached)"); if (OnRaidStart != null) OnRaidStart(); }
                 if (live && !InRaid && was) { if (OnRaidEnd != null) OnRaidEnd(); }
@@ -1051,18 +1138,20 @@ namespace Silentivm
             List<string> fresh;
             try { long o = offset; string p = partial; fresh = ReadLines(file, ref o, ref p, false); offset = o; partial = p; }
             catch { return; }
-            foreach (var ln in fresh)
+            var events = fresh.Select(l => new KeyValuePair<string, bool>(l, false)).ToList();
+            if (Arena) events.AddRange(ReadLifecycle(false).Select(l => new KeyValuePair<string, bool>(l, true)));
+            foreach (var e in events.OrderBy(e => Ts(e.Key), StringComparer.Ordinal))
             {
-                int c = Classify(ln);
-                if (c == 1) { Log.W("RAID START at " + Ts(ln)); if (live && OnRaidStart != null) OnRaidStart(); }
-                else if (c == -1) { Log.W("RAID END at " + Ts(ln)); if (live && OnRaidEnd != null) OnRaidEnd(); }
+                int c = e.Value ? ClassifyLifecycle(e.Key) : Classify(e.Key);
+                if (c == 1) { Log.W("RAID START at " + Ts(e.Key)); if (live && OnRaidStart != null) OnRaidStart(); }
+                else if (c == -1) { Log.W((Arena ? "MATCH END at " : "RAID END at ") + Ts(e.Key)); if (live && OnRaidEnd != null) OnRaidEnd(); }
             }
 
             // If Tarkov closes during a raid, treat the raid as ended.
             if ((DateTime.Now - lastProcCheck).TotalSeconds >= 3)
             {
                 lastProcCheck = DateTime.Now;
-                bool running = IsTarkovRunning();
+                bool running = IsGameRunning();
                 if (!running && tarkovRunning && InRaid)
                 {
                     InRaid = false; Log.W("RAID END (Tarkov closed during raid)");
@@ -1072,12 +1161,92 @@ namespace Silentivm
             }
         }
 
-        public static bool IsTarkovRunning()
+        public bool IsGameRunning()
         {
-            try { var ps = Process.GetProcessesByName("EscapeFromTarkov"); bool r = ps.Length > 0; foreach (var p in ps) p.Dispose(); return r; } catch { return false; }
+            try { var ps = Process.GetProcessesByName(ProcessName); bool r = ps.Length > 0; foreach (var p in ps) p.Dispose(); return r; } catch { return false; }
+        }
+
+        List<string> ReadLifecycle(bool fromStart)
+        {
+            try
+            {
+                if (lifeFile == null || !File.Exists(lifeFile))
+                {
+                    var files = Directory.GetFiles(curFolder, "*lifecycle*.log");
+                    if (files.Length == 0) return new List<string>();
+                    lifeFile = files.OrderByDescending(f => File.GetLastWriteTimeUtc(f)).First();
+                    fromStart = true;
+                }
+                long o = lifeOffset; string p = lifePartial;
+                var lines = ReadLines(lifeFile, ref o, ref p, fromStart);
+                lifeOffset = o; lifePartial = p;
+                return lines;
+            }
+            catch { return new List<string>(); }
         }
 
         public string FolderName { get { return curFolder == null ? "" : Path.GetFileName(curFolder); } }
+    }
+
+    // Watches every detected Logs folder (Escape from Tarkov and Escape from Tarkov: Arena) at the same time.
+    class LogHub
+    {
+        readonly List<Watcher> watchers = new List<Watcher>();
+        public List<string> CustomDirs = new List<string>();
+        public string CustomLogsPath = "";
+        public Action OnRaidStart, OnRaidEnd;
+        DateTime lastSearch = DateTime.MinValue;
+        bool inRaid;
+
+        public bool InRaid { get { return inRaid; } }
+        public int RootCount { get { return watchers.Count; } }
+
+        public string RootsText()
+        {
+            return watchers.Count == 0 ? "not found yet" : string.Join("; ", watchers.Select(w => w.LogsRoot).ToArray());
+        }
+
+        public void ResetRoots()
+        {
+            watchers.Clear();
+            lastSearch = DateTime.MinValue;
+        }
+
+        void Search()
+        {
+            if ((DateTime.Now - lastSearch).TotalSeconds < 10) return;
+            lastSearch = DateTime.Now;
+            foreach (var root in Watcher.FindLogsRoots(CustomLogsPath, CustomDirs))
+            {
+                if (watchers.Any(x => x.LogsRoot.Equals(root, StringComparison.OrdinalIgnoreCase))) continue;
+                bool arena = Watcher.IsArenaRoot(root);
+                var w = new Watcher { LogsRoot = root, Arena = arena, ProcessName = arena ? "EscapeFromTarkovArena" : "EscapeFromTarkov" };
+                w.OnRaidStart = Start;
+                w.OnRaidEnd = End;
+                watchers.Add(w);
+                Log.W("logs root: " + root + (arena ? " (Arena)" : " (Escape from Tarkov)"));
+            }
+        }
+
+        void Start()
+        {
+            if (inRaid) return;
+            inRaid = true;
+            if (OnRaidStart != null) OnRaidStart();
+        }
+
+        void End()
+        {
+            if (!inRaid || watchers.Any(w => w.InRaid)) return;
+            inRaid = false;
+            if (OnRaidEnd != null) OnRaidEnd();
+        }
+
+        public void Tick()
+        {
+            Search();
+            foreach (var w in watchers) w.Tick(true);
+        }
     }
 
     // Tray app
@@ -1085,7 +1254,7 @@ namespace Silentivm
     {
         readonly NotifyIcon tray = new NotifyIcon();
         readonly AudioCtl audio = new AudioCtl();
-        readonly Watcher watcher = new Watcher();
+        readonly LogHub watcher = new LogHub();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         readonly ContextMenuStrip menu = new ContextMenuStrip();
         readonly ToolStripMenuItem miHeader = new ToolStripMenuItem("SILENTIVM");
@@ -1165,10 +1334,8 @@ namespace Silentivm
             tray.Visible = true;
 
             watcher.CustomLogsPath = cfg.logsPath;
-            watcher.LogsRoot = watcher.FindLogsRoot();
-            Log.W("SILENTIVM started. logs root: " + (watcher.LogsRoot ?? "not found yet") + ", mode=" + cfg.mode + ", targets=[" + string.Join(", ", cfg.targets.ToArray()) + "], enabled=" + cfg.enabled);
-            if (watcher.LogsRoot == null)
-                tray.ShowBalloonTip(6000, "SILENTIVM", "Escape from Tarkov logs not found yet. Set logsPath in config.json if the game is installed in a custom folder.", ToolTipIcon.Info);
+            watcher.CustomDirs = cfg.logDirs;
+            Log.W("SILENTIVM started. logs roots: " + watcher.RootsText() + ", mode=" + cfg.mode + ", targets=[" + string.Join(", ", cfg.targets.ToArray()) + "], enabled=" + cfg.enabled);
 
             watcher.OnRaidStart = () => { if (cfg.enabled) audio.Begin("raid start", false); };
             watcher.OnRaidEnd = () => { audio.End("raid end", true); };
@@ -1219,7 +1386,7 @@ namespace Silentivm
             try
             {
                 if (tickCount % 3 == 0 && Config.ChangedOnDisk()) ReloadConfig();
-                watcher.Tick(true);
+                watcher.Tick();
                 tickCount++;
                 if (audio.Active && !audio.TestActive && tickCount % 2 == 0) audio.Keep();
                 var want = audio.Active ? iconDim : iconNormal;
@@ -1233,14 +1400,14 @@ namespace Silentivm
         {
             var c = Config.Load(false);
             if (c == null) return;
-            bool logsChanged = c.logsPath != cfg.logsPath;
+            bool logsChanged = c.logsPath != cfg.logsPath || !c.logDirs.SequenceEqual(cfg.logDirs, StringComparer.OrdinalIgnoreCase);
             bool audioChanged = c.mode != cfg.mode || c.duckPercent != cfg.duckPercent ||
                 !c.targets.SequenceEqual(cfg.targets, StringComparer.OrdinalIgnoreCase);
             bool wasEnabled = cfg.enabled;
             cfg = c; audio.Cfg = cfg;
             audio.Apply(cfg);
             ApplyStartup();
-            if (logsChanged) { watcher.CustomLogsPath = cfg.logsPath; watcher.ResetRoot(); }
+            if (logsChanged) { watcher.CustomLogsPath = cfg.logsPath; watcher.CustomDirs = cfg.logDirs; watcher.ResetRoots(); }
             Log.W("config.json reloaded");
             if (wasEnabled && !cfg.enabled) audio.End("disabled", true);
             else if (!wasEnabled && cfg.enabled && watcher.InRaid) audio.Begin("enabled during raid", false);
@@ -1280,7 +1447,7 @@ namespace Silentivm
         void RefreshUi()
         {
             string st = !cfg.enabled ? "Disabled"
-                : watcher.LogsRoot == null ? "Waiting for Tarkov logs"
+                : watcher.RootCount == 0 ? "Waiting for Tarkov logs"
                 : watcher.InRaid ? (audio.Active ? "In raid, audio " + ((audio.ActiveMode == Config.ModePause || audio.ActiveMode == Config.ModeFadePause) ? "paused" : audio.ActiveMode == Config.ModeDuck ? "ducked" : "muted") : "In raid")
                 : "Watching, out of raid";
             if (audio.TestActive) st = "Test active";

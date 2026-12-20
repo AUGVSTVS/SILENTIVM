@@ -119,4 +119,4 @@ Before changing any audio, SILENTIVM saves the original state to `restore.state`
 
 Escape from Tarkov is a trademark of Battlestate Games. SILENTIVM is an independent project and is not affiliated with Battlestate Games.
 
-Made by AVGVSTVS: https://x.com/AVGVSTVS_III
+Made by AVGVSTVS: https://x.com/AVGVSTVS_

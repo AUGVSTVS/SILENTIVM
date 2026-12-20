@@ -17,7 +17,7 @@ SILENTIVM sits in your system tray and watches for Tarkov raids. When a raid sta
 * It draws no overlays on top of the game.
 * It makes no network calls of any kind.
 
-Audio is changed only through the normal Windows volume mixer and the Windows media controls, the same way the Windows volume mixer sliders work.
+Audio is changed only through the normal Windows volume mixer, plus the play pause media key in Pause Media mode.
 
 ## Raid audio modes
 
@@ -27,9 +27,9 @@ Pick a mode from the tray menu or set `mode` in `config.json`.
 | --- | --- | --- | --- |
 | Fade & Mute (default) | `fadeMute` | Smooth 1 second fade to silence, then mute | Unmute and fade back to the exact volume you had |
 | Duck Volume | `duck` | Smooth fade down to a set level, 15% by default | Fade back to the exact volume you had |
-| Pause Media | `pause` | Pauses playback through the Windows media controls | Resumes only if SILENTIVM paused it |
+| Pause Media | `pause` | Presses the play pause media key if a chosen app is playing sound | Presses it again only if SILENTIVM paused and the app is still silent |
 
-Fade & Mute is the best pick for live streams and music, because live streams keep playing live while silent. Pause Media suits regular videos and songs you want to pick up where you left off.
+Fade & Mute is the best pick for live streams and music, because live streams keep playing live while silent. Pause Media suits regular videos and songs you want to pick up where you left off. The media key goes to whichever app Windows treats as the current media app, so keep the chosen app as the one playing.
 
 ## Supported apps
 
@@ -102,7 +102,6 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 The script uses the C# compiler included with .NET Framework 4.x on Windows 10 and 11, so Visual Studio is not needed. The result is `dist\SILENTIVM.exe` with the icon and a default `config.json` beside it.
 
-
 ## Crash safety
 
 Before changing any audio, SILENTIVM saves the original state to `restore.state`. A small watchdog process waits in the background, and if SILENTIVM is killed or crashes mid raid, the watchdog puts your audio back.
@@ -118,3 +117,5 @@ Before changing any audio, SILENTIVM saves the original state to `restore.state`
 [MIT](LICENSE). Copyright (c) 2026 AVGVSTVS.
 
 Escape from Tarkov is a trademark of Battlestate Games. SILENTIVM is an independent project and is not affiliated with Battlestate Games.
+
+Made by AVGVSTVS: https://x.com/AVGVSTVS_III

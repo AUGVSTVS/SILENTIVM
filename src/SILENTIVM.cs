@@ -1,20 +1,5 @@
-// SILENTIVM
-// Automatic raid audio control for Escape from Tarkov.
-// Copyright (c) 2026 AVGVSTVS. MIT License.
-//
-// What it does
-//   Watches the plain text log files that Escape from Tarkov writes to its Logs folder.
-//   When a raid starts, the chosen apps (Chrome, Spotify, Edge, Firefox, Brave, Opera GX, ...)
-//   are faded and muted, ducked, or paused. When the raid ends (extract, death, or leaving),
-//   their audio is restored exactly as it was.
-//
-// Safety
-//   Read only log tailing. No game file edits, no memory reading, no injection,
-//   no overlays, no network calls. Audio is controlled through the normal Windows
-//   Core Audio mixer and the Windows media session controls.
-//
-// Build
-//   Run build.ps1. It uses the csc.exe compiler that ships with .NET Framework 4.x on Windows.
+// SILENTIVM by AVGVSTVS. MIT License.
+// Reads Escape from Tarkov log files (read only) and fades, mutes, ducks or pauses chosen apps during raids.
 
 using System;
 using System.Collections;
@@ -67,9 +52,7 @@ namespace Silentivm
         }
     }
 
-    // ------------------------------------------------------------------
     // Settings (config.json next to the executable)
-    // ------------------------------------------------------------------
     class Config
     {
         public const string ModeFadeMute = "fadeMute";
@@ -262,9 +245,7 @@ namespace Silentivm
         }
     }
 
-    // ------------------------------------------------------------------
     // Windows Core Audio (per app volume mixer sessions)
-    // ------------------------------------------------------------------
     static class Audio
     {
         [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorCo { }
@@ -325,6 +306,15 @@ namespace Silentivm
             [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
         }
 
+        [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IAudioMeterInformation
+        {
+            [PreserveSig] int GetPeakValue(out float peak);
+            [PreserveSig] int GetMeteringChannelCount(out int count);
+            [PreserveSig] int GetChannelsPeakValues(int count, [Out] float[] peaks);
+            [PreserveSig] int QueryHardwareSupport(out int mask);
+        }
+
         public class Sess
         {
             public string Id;
@@ -332,6 +322,7 @@ namespace Silentivm
             public string Proc;
             public float Vol;
             public bool Mute;
+            public float Peak;
             public ISimpleAudioVolume V;
             public void SetVol(float v) { Guid g = Guid.Empty; V.SetMasterVolume(Math.Max(0f, Math.Min(1f, v)), ref g); }
             public void SetMute(bool m) { Guid g = Guid.Empty; V.SetMute(m, ref g); }
@@ -380,6 +371,9 @@ namespace Silentivm
                         string id; c2.GetSessionInstanceIdentifier(out id);
                         var s = new Sess { Id = id ?? (pid + ":" + i), Pid = pid, Proc = nm, V = v };
                         s.Vol = s.GetVol(); s.Mute = s.GetMute();
+                        var meter = so as IAudioMeterInformation;
+                        float peak;
+                        if (meter != null && meter.GetPeakValue(out peak) == 0) s.Peak = peak;
                         list.Add(s);
                         so = null; // keep the COM object alive through V
                     }
@@ -398,196 +392,7 @@ namespace Silentivm
         }
     }
 
-    // ------------------------------------------------------------------
-    // Windows media session controls (GSMTC), used by Pause Media mode.
-    // Talks to the WinRT API directly so no extra packages are needed.
-    // ------------------------------------------------------------------
-    static class MediaSessions
-    {
-        [DllImport("combase.dll")] static extern int RoInitialize(uint type);
-        [DllImport("combase.dll", CharSet = CharSet.Unicode)] static extern int WindowsCreateString(string s, int len, out IntPtr h);
-        [DllImport("combase.dll")] static extern int WindowsDeleteString(IntPtr h);
-        [DllImport("combase.dll")] static extern IntPtr WindowsGetStringRawBuffer(IntPtr h, out uint len);
-        [DllImport("combase.dll")] static extern int RoGetActivationFactory(IntPtr classId, ref Guid iid, out IntPtr factory);
-
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnReqAsync(IntPtr self, out IntPtr op);
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnGetPtr(IntPtr self, out IntPtr p);
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnGetStatus(IntPtr self, out int status);
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnGetHString(IntPtr self, out IntPtr h);
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnGetSize(IntPtr self, out uint n);
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int FnGetAt(IntPtr self, uint i, out IntPtr p);
-        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate uint FnRelease(IntPtr self);
-
-        static readonly Guid IID_ManagerStatics = new Guid("2050c4ee-11a0-57de-aed7-c97c70338245");
-        static bool roInit;
-
-        static IntPtr Slot(IntPtr obj, int index)
-        {
-            IntPtr vtbl = Marshal.ReadIntPtr(obj);
-            return Marshal.ReadIntPtr(vtbl, index * IntPtr.Size);
-        }
-
-        static T Fn<T>(IntPtr obj, int index) where T : class
-        {
-            return (T)(object)Marshal.GetDelegateForFunctionPointer(Slot(obj, index), typeof(T));
-        }
-
-        static void Release(IntPtr p)
-        {
-            if (p != IntPtr.Zero) Fn<FnRelease>(p, 2)(p);
-        }
-
-        // IAsyncOperation vtable: IInspectable (0..5), IAsyncInfo (6..10), put_Completed (11), get_Completed (12), GetResults (13).
-        // IAsyncInfo.get_Status is slot 7. AsyncStatus: 0 Started, 1 Completed, 2 Canceled, 3 Error.
-        static bool WaitOp(IntPtr op, out IntPtr result, bool wantResult)
-        {
-            result = IntPtr.Zero;
-            if (op == IntPtr.Zero) return false;
-            try
-            {
-                var getStatus = Fn<FnGetStatus>(op, 7);
-                int st = 0;
-                var sw = Stopwatch.StartNew();
-                while (true)
-                {
-                    if (getStatus(op, out st) != 0) return false;
-                    if (st != 0) break;
-                    if (sw.ElapsedMilliseconds > 3000) return false;
-                    Thread.Sleep(15);
-                }
-                if (st != 1) return false;
-                if (wantResult && Fn<FnGetPtr>(op, 13)(op, out result) != 0) return false;
-                return true;
-            }
-            finally { Release(op); }
-        }
-
-        static IntPtr GetManager()
-        {
-            if (!roInit) { RoInitialize(1); roInit = true; }
-            IntPtr hs, factory = IntPtr.Zero, op;
-            if (WindowsCreateString("Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager",
-                "Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager".Length, out hs) != 0) return IntPtr.Zero;
-            try
-            {
-                Guid iid = IID_ManagerStatics;
-                if (RoGetActivationFactory(hs, ref iid, out factory) != 0 || factory == IntPtr.Zero) return IntPtr.Zero;
-                if (Fn<FnReqAsync>(factory, 6)(factory, out op) != 0) return IntPtr.Zero;
-                IntPtr mgr;
-                return WaitOp(op, out mgr, true) ? mgr : IntPtr.Zero;
-            }
-            finally
-            {
-                Release(factory);
-                WindowsDeleteString(hs);
-            }
-        }
-
-        public class MediaSession
-        {
-            public IntPtr Ptr;
-            public string SourceApp;
-            public int Status; // 4 Playing, 5 Paused
-        }
-
-        // Known media session ids that do not contain the process name.
-        static readonly Dictionary<string, string[]> Aliases = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
-        {
-            { "chrome", new[] { "chrome" } },
-            { "spotify", new[] { "spotify" } },
-            { "msedge", new[] { "msedge", "edge" } },
-            { "firefox", new[] { "firefox", "308046b0af4a39cb" } },
-            { "brave", new[] { "brave" } },
-            { "opera", new[] { "opera" } },
-        };
-
-        public static bool Matches(string sourceApp, IEnumerable<string> processes)
-        {
-            if (string.IsNullOrEmpty(sourceApp)) return false;
-            string src = sourceApp.ToLowerInvariant();
-            foreach (var p0 in processes)
-            {
-                string p = Config.CleanProcess(p0).ToLowerInvariant();
-                if (p.Length == 0) continue;
-                string[] al;
-                if (!Aliases.TryGetValue(p, out al)) al = new[] { p };
-                foreach (var a in al) if (src.Contains(a)) return true;
-            }
-            return false;
-        }
-
-        static string ReadHString(IntPtr h)
-        {
-            if (h == IntPtr.Zero) return "";
-            uint len;
-            IntPtr buf = WindowsGetStringRawBuffer(h, out len);
-            string s = buf == IntPtr.Zero ? "" : Marshal.PtrToStringUni(buf, (int)len);
-            WindowsDeleteString(h);
-            return s ?? "";
-        }
-
-        // Returns the current media sessions, or null when GSMTC is unavailable.
-        public static List<MediaSession> List()
-        {
-            IntPtr mgr = IntPtr.Zero, view = IntPtr.Zero;
-            try
-            {
-                mgr = GetManager();
-                if (mgr == IntPtr.Zero) return null;
-                // IGlobalSystemMediaTransportControlsSessionManager.GetSessions is slot 7.
-                if (Fn<FnGetPtr>(mgr, 7)(mgr, out view) != 0 || view == IntPtr.Zero) return null;
-                uint n;
-                // IVectorView.GetSize is slot 7, GetAt is slot 6.
-                if (Fn<FnGetSize>(view, 7)(view, out n) != 0) return null;
-                var res = new List<MediaSession>();
-                for (uint i = 0; i < n; i++)
-                {
-                    IntPtr s;
-                    if (Fn<FnGetAt>(view, 6)(view, i, out s) != 0 || s == IntPtr.Zero) continue;
-                    var ms = new MediaSession { Ptr = s, Status = -1 };
-                    IntPtr h;
-                    // Session.SourceAppUserModelId is slot 6, GetPlaybackInfo is slot 9.
-                    ms.SourceApp = Fn<FnGetHString>(s, 6)(s, out h) == 0 ? ReadHString(h) : "";
-                    IntPtr info;
-                    if (Fn<FnGetPtr>(s, 9)(s, out info) == 0 && info != IntPtr.Zero)
-                    {
-                        int st;
-                        // PlaybackInfo.PlaybackStatus is slot 7.
-                        if (Fn<FnGetStatus>(info, 7)(info, out st) == 0) ms.Status = st;
-                        Release(info);
-                    }
-                    res.Add(ms);
-                }
-                return res;
-            }
-            catch (Exception ex) { Log.W("media session error: " + ex.Message); return null; }
-            finally { Release(view); Release(mgr); }
-        }
-
-        public static void Free(List<MediaSession> list)
-        {
-            if (list == null) return;
-            foreach (var m in list) Release(m.Ptr);
-        }
-
-        static bool Command(MediaSession m, int slot)
-        {
-            try
-            {
-                IntPtr op;
-                if (Fn<FnReqAsync>(m.Ptr, slot)(m.Ptr, out op) != 0) return false;
-                IntPtr ignore;
-                return WaitOp(op, out ignore, false);
-            }
-            catch { return false; }
-        }
-
-        // Session.TryPlayAsync is slot 10, TryPauseAsync is slot 11.
-        public static bool TryPause(MediaSession m) { return Command(m, 11); }
-        public static bool TryPlay(MediaSession m) { return Command(m, 10); }
-    }
-
-    // Media key fallback for apps that do not expose a Windows media session.
+    // Play/pause media key, used by Pause Media mode.
     static class MediaKeys
     {
         [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
@@ -598,27 +403,9 @@ namespace Silentivm
             keybd_event(VK_MEDIA_PLAY_PAUSE, 0, 0, UIntPtr.Zero);
             keybd_event(VK_MEDIA_PLAY_PAUSE, 0, 2, UIntPtr.Zero);
         }
-
-        public static bool AnyTargetRunning(IEnumerable<string> processes)
-        {
-            foreach (var p in processes)
-            {
-                try
-                {
-                    var ps = Process.GetProcessesByName(Config.CleanProcess(p));
-                    bool r = ps.Length > 0;
-                    foreach (var x in ps) x.Dispose();
-                    if (r) return true;
-                }
-                catch { }
-            }
-            return false;
-        }
     }
 
-    // ------------------------------------------------------------------
     // Audio controller: applies the raid mode and restores afterwards.
-    // ------------------------------------------------------------------
     class AudioCtl
     {
         public static readonly string StatePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "restore.state");
@@ -636,8 +423,8 @@ namespace Silentivm
         readonly Dictionary<string, float> saved = new Dictionary<string, float>(); // session id -> original volume
         readonly HashSet<string> savedProcs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         float refVol = 1f;
-        readonly HashSet<string> pausedByUs = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // media session source ids
-        bool pausedByKey;
+        bool pausedByKey; // Pause mode: the media key was pressed by us and still needs to be pressed again
+        bool sawAudible;  // Pause mode: target audio was seen playing during this raid
 
         public void Apply(Config c)
         {
@@ -648,12 +435,9 @@ namespace Silentivm
             }
         }
 
-        public string CurrentMode { get { lock (lk) { return mode; } } }
-
         List<string> KnownProcesses(Config c) { return c.processes.Concat(c.targets).Distinct(StringComparer.OrdinalIgnoreCase).ToList(); }
         public Config Cfg;
 
-        // ---------- crash safe state ----------
         void Persist()
         {
             try
@@ -662,9 +446,9 @@ namespace Silentivm
                 sb.AppendLine("mode=" + ActiveMode);
                 sb.AppendLine("ref=" + refVol.ToString(CultureInfo.InvariantCulture));
                 sb.AppendLine("key=" + (pausedByKey ? "1" : "0"));
+                sb.AppendLine("audible=" + (sawAudible ? "1" : "0"));
                 foreach (var kv in saved) sb.AppendLine("vol=" + kv.Value.ToString(CultureInfo.InvariantCulture) + "\t" + kv.Key);
                 foreach (var p in savedProcs) sb.AppendLine("proc=" + p);
-                foreach (var p in pausedByUs) sb.AppendLine("paused=" + p);
                 File.WriteAllText(StatePath, sb.ToString());
             }
             catch (Exception ex) { Log.W("persist error: " + ex.Message); }
@@ -683,15 +467,14 @@ namespace Silentivm
                     string m = Config.ModeFadeMute; float rv = -1f; bool key = false;
                     var ids = new Dictionary<string, float>();
                     var procs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    var paused = new List<string>();
                     foreach (var line in File.ReadAllLines(StatePath))
                     {
                         float v;
                         if (line.StartsWith("mode=")) m = line.Substring(5).Trim();
                         else if (line.StartsWith("ref=")) float.TryParse(line.Substring(4), NumberStyles.Float, CultureInfo.InvariantCulture, out rv);
                         else if (line.StartsWith("key=")) key = line.Substring(4).Trim() == "1";
+                        else if (line.StartsWith("audible=")) sawAudible = line.Substring(8).Trim() == "1";
                         else if (line.StartsWith("proc=")) procs.Add(line.Substring(5).Trim());
-                        else if (line.StartsWith("paused=")) paused.Add(line.Substring(7));
                         else if (line.StartsWith("vol="))
                         {
                             var p = line.Substring(4).Split('\t');
@@ -702,7 +485,9 @@ namespace Silentivm
                     int n = 0;
                     if (m == Config.ModePause)
                     {
-                        n = ResumeSessions(paused, key, procs);
+                        pausedByKey = key;
+                        n = ResumePause(procs) ? 1 : 0;
+                        pausedByKey = false; sawAudible = false;
                     }
                     else
                     {
@@ -724,7 +509,6 @@ namespace Silentivm
             }
         }
 
-        // ---------- raid start ----------
         public bool Begin(string why, bool test)
         {
             lock (lk)
@@ -773,45 +557,26 @@ namespace Silentivm
 
         bool BeginPause(string why)
         {
-            pausedByUs.Clear(); pausedByKey = false;
-            var sessions = MediaSessions.List();
-            int matched = 0;
-            if (sessions != null)
-            {
-                foreach (var m in sessions)
-                {
-                    if (!MediaSessions.Matches(m.SourceApp, targets)) continue;
-                    matched++;
-                    if (m.Status == 4 && MediaSessions.TryPause(m)) pausedByUs.Add(m.SourceApp);
-                }
-                MediaSessions.Free(sessions);
-            }
-            if (pausedByUs.Count > 0)
-            {
-                Log.W(why + ": paused " + pausedByUs.Count + " media session(s): " + string.Join(", ", pausedByUs.ToArray()));
-                return true;
-            }
-            if (matched > 0)
-            {
-                Log.W(why + ": target media is not playing, armed in case it starts during the raid");
-                return true;
-            }
-            // No Windows media session for the targets. Fall back to the play/pause media key,
-            // only when a target app plays audio and no other app owns the current media session.
-            bool otherMedia = sessions != null && sessions.Any(m => m.Status == 4);
-            bool audible = Audio.Sessions(targets).Any(s => !s.Mute && s.Vol > 0.0005f);
-            if (!otherMedia && audible && MediaKeys.AnyTargetRunning(targets))
+            pausedByKey = false;
+            sawAudible = TargetPlaying(targets);
+            savedProcs.Clear();
+            foreach (var t in targets) savedProcs.Add(t);
+            if (sawAudible)
             {
                 MediaKeys.PlayPause();
                 pausedByKey = true;
-                Log.W(why + ": paused with the media key (no media session found)");
-                return true;
+                Log.W(why + ": pressed the play/pause media key");
             }
-            Log.W(why + ": nothing to pause yet, armed in case media starts during the raid");
+            else Log.W(why + ": no audible target app yet, watching for audio that starts during the raid");
             return true;
         }
 
-        // ---------- during a raid ----------
+        // True when a target app is actually playing sound right now.
+        static bool TargetPlaying(IEnumerable<string> procs)
+        {
+            return Audio.Sessions(procs).Any(x => !x.Mute && x.Vol > 0.0005f && x.Peak > 0.0001f);
+        }
+
         // Catches sessions or players that start later (new tab, next track, app launched mid raid).
         public void Keep()
         {
@@ -822,16 +587,15 @@ namespace Silentivm
                 {
                     if (ActiveMode == Config.ModePause)
                     {
-                        var sessions = MediaSessions.List();
-                        if (sessions == null) return;
-                        bool changed = false;
-                        foreach (var m in sessions)
+                        // If the target starts playing after the raid began, pause it once.
+                        if (!pausedByKey && !sawAudible && TargetPlaying(targets))
                         {
-                            if (MediaSessions.Matches(m.SourceApp, targets) && m.Status == 4 && MediaSessions.TryPause(m))
-                            { pausedByUs.Add(m.SourceApp); changed = true; }
+                            sawAudible = true;
+                            MediaKeys.PlayPause();
+                            pausedByKey = true;
+                            Persist();
+                            Log.W("pressed the play/pause media key for audio that started during raid");
                         }
-                        MediaSessions.Free(sessions);
-                        if (changed) { Persist(); Log.W("paused target media that started during raid"); }
                         return;
                     }
                     bool duck = ActiveMode == Config.ModeDuck;
@@ -863,7 +627,6 @@ namespace Silentivm
             }
         }
 
-        // ---------- raid end ----------
         public void End(string why, bool fade)
         {
             lock (lk)
@@ -873,8 +636,8 @@ namespace Silentivm
                 {
                     if (ActiveMode == Config.ModePause)
                     {
-                        int n = ResumeSessions(pausedByUs.ToList(), pausedByKey, savedProcs.Count > 0 ? savedProcs : new HashSet<string>(targets, StringComparer.OrdinalIgnoreCase));
-                        Log.W(why + ": resumed " + n + " media session(s)");
+                        bool resumed = ResumePause(savedProcs.Count > 0 ? savedProcs : new HashSet<string>(targets, StringComparer.OrdinalIgnoreCase));
+                        Log.W(why + (resumed ? ": pressed the play/pause media key to resume" : ": nothing to resume"));
                     }
                     else
                     {
@@ -905,31 +668,18 @@ namespace Silentivm
                 }
                 catch (Exception ex) { Log.W("restore error: " + ex.Message); }
                 Active = false; TestActive = false; ActiveMode = "";
-                saved.Clear(); savedProcs.Clear(); pausedByUs.Clear(); pausedByKey = false;
+                saved.Clear(); savedProcs.Clear(); pausedByKey = false; sawAudible = false;
                 ClearPersist();
             }
         }
 
-        int ResumeSessions(List<string> sources, bool key, IEnumerable<string> procs)
+        // Press the media key again only if we paused and the target is still silent, so media the user already resumed is left alone.
+        bool ResumePause(IEnumerable<string> procs)
         {
-            int n = 0;
-            if (sources.Count > 0)
-            {
-                var sessions = MediaSessions.List();
-                if (sessions != null)
-                {
-                    foreach (var m in sessions)
-                        if (sources.Contains(m.SourceApp, StringComparer.OrdinalIgnoreCase) && m.Status != 4 && MediaSessions.TryPlay(m)) n++;
-                    MediaSessions.Free(sessions);
-                }
-            }
-            else if (key)
-            {
-                // Only press play again if the target is still silent, meaning it is still paused.
-                bool audible = Audio.Sessions(procs).Any(s => !s.Mute && s.Vol > 0.0005f);
-                if (!audible) { MediaKeys.PlayPause(); n++; }
-            }
-            return n;
+            if (!pausedByKey) return false;
+            if (TargetPlaying(procs)) return false;
+            MediaKeys.PlayPause();
+            return true;
         }
 
         // Emergency restore, no fade.
@@ -937,10 +687,8 @@ namespace Silentivm
 
         public void TestToggle()
         {
-            bool wasTest = TestActive;
             if (Active && TestActive) End("test", true);
             else if (!Active) Begin("test", true);
-            GC.KeepAlive(wasTest);
         }
 
         // Smooth fade of each session from its current level to its target level.
@@ -968,9 +716,7 @@ namespace Silentivm
         }
     }
 
-    // ------------------------------------------------------------------
     // Tarkov log watcher (read only)
-    // ------------------------------------------------------------------
     class Watcher
     {
         public string LogsRoot;
@@ -979,7 +725,6 @@ namespace Silentivm
         long offset;
         string partial = "";
         public bool InRaid { get; private set; }
-        public string LastEvent = "none";
         public Action OnRaidStart, OnRaidEnd;
         DateTime lastProcCheck = DateTime.MinValue;
         DateTime lastRootSearch = DateTime.MinValue;
@@ -1050,11 +795,9 @@ namespace Silentivm
             AddIfDir(cands, dir);
         }
 
-        public static List<string> FindCandidates(string custom)
+        static List<string> FindCandidates()
         {
             var cands = new List<string>();
-            if (!string.IsNullOrEmpty(custom)) AddGameDir(cands, Environment.ExpandEnvironmentVariables(custom));
-
             // BSG Launcher and any other install registered with Windows.
             foreach (var root in new[] { Registry.LocalMachine, Registry.CurrentUser })
             {
@@ -1118,7 +861,7 @@ namespace Silentivm
                 foreach (var c in custom) if (Directory.Exists(c)) return c;
                 Log.W("custom logsPath not found: " + CustomLogsPath + ", falling back to auto detect");
             }
-            var cands = FindCandidates(null);
+            var cands = FindCandidates();
             foreach (var c in cands) if (HasLogs(c)) return c;
             foreach (var c in cands) if (Directory.Exists(c)) return c;
             return null;
@@ -1202,7 +945,7 @@ namespace Silentivm
             {
                 bool first = curFolder == null;
                 // A new log folder means Tarkov was restarted, so any open raid is over.
-                if (!first && InRaid) { InRaid = false; LastEvent = "raid end (new game launch)"; Log.W("RAID END (new Tarkov log folder)"); if (live && OnRaidEnd != null) OnRaidEnd(); }
+                if (!first && InRaid) { InRaid = false; Log.W("RAID END (new Tarkov log folder)"); if (live && OnRaidEnd != null) OnRaidEnd(); }
                 curFolder = folder; curFile = file;
                 Log.W("watching " + file);
                 // Read the existing content to learn the current state.
@@ -1214,7 +957,7 @@ namespace Silentivm
                 foreach (var ln in lines) Classify(ln);
                 bool running = IsTarkovRunning();
                 if (!running && InRaid) InRaid = false;
-                if (live && InRaid && !was) { LastEvent = "in raid (detected on attach)"; Log.W("RAID START (already in raid when attached)"); if (OnRaidStart != null) OnRaidStart(); }
+                if (live && InRaid && !was) { Log.W("RAID START (already in raid when attached)"); if (OnRaidStart != null) OnRaidStart(); }
                 if (live && !InRaid && was) { if (OnRaidEnd != null) OnRaidEnd(); }
                 return;
             }
@@ -1225,8 +968,8 @@ namespace Silentivm
             foreach (var ln in fresh)
             {
                 int c = Classify(ln);
-                if (c == 1) { LastEvent = "raid start " + Ts(ln); Log.W("RAID START at " + Ts(ln)); if (live && OnRaidStart != null) OnRaidStart(); }
-                else if (c == -1) { LastEvent = "raid end " + Ts(ln); Log.W("RAID END at " + Ts(ln)); if (live && OnRaidEnd != null) OnRaidEnd(); }
+                if (c == 1) { Log.W("RAID START at " + Ts(ln)); if (live && OnRaidStart != null) OnRaidStart(); }
+                else if (c == -1) { Log.W("RAID END at " + Ts(ln)); if (live && OnRaidEnd != null) OnRaidEnd(); }
             }
 
             // If Tarkov closes during a raid, treat the raid as ended.
@@ -1236,7 +979,7 @@ namespace Silentivm
                 bool running = IsTarkovRunning();
                 if (!running && tarkovRunning && InRaid)
                 {
-                    InRaid = false; LastEvent = "raid end (Tarkov closed)"; Log.W("RAID END (Tarkov closed during raid)");
+                    InRaid = false; Log.W("RAID END (Tarkov closed during raid)");
                     if (live && OnRaidEnd != null) OnRaidEnd();
                 }
                 tarkovRunning = running;
@@ -1251,9 +994,7 @@ namespace Silentivm
         public string FolderName { get { return curFolder == null ? "" : Path.GetFileName(curFolder); } }
     }
 
-    // ------------------------------------------------------------------
     // Tray app
-    // ------------------------------------------------------------------
     class TrayApp : ApplicationContext
     {
         readonly NotifyIcon tray = new NotifyIcon();
@@ -1550,8 +1291,6 @@ namespace Silentivm
 
     static class Program
     {
-        [DllImport("kernel32.dll")] static extern bool SetProcessShutdownParameters(uint level, uint flags);
-
         [STAThread]
         static int Main(string[] args)
         {
@@ -1578,7 +1317,6 @@ namespace Silentivm
                 if (!created) return 0;
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                try { SetProcessShutdownParameters(0x3FF, 0); } catch { }
                 Application.ThreadException += (s, e) => { Log.W("UI exception: " + e.Exception); };
                 AppDomain.CurrentDomain.UnhandledException += (s, e) =>
                 {

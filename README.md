@@ -17,7 +17,7 @@ SILENTIVM sits in your system tray and watches for Tarkov raids. When a raid sta
 * It draws no overlays on top of the game.
 * It makes no network calls of any kind.
 
-Audio is changed only through the normal Windows volume mixer, plus the play pause media key in Pause Media mode.
+Audio is changed only through the normal Windows volume mixer, plus the play pause media key in the pause modes.
 
 ## Raid audio modes
 
@@ -26,10 +26,11 @@ Pick a mode from the tray menu or set `mode` in `config.json`.
 | Mode | `config.json` value | What happens on raid start | What happens on raid end |
 | --- | --- | --- | --- |
 | Fade & Mute (default) | `fadeMute` | Smooth 1 second fade to silence, then mute | Unmute and fade back to the exact volume you had |
+| Fade & Pause | `fadePause` | Smooth fade down to silence, pause, then volume goes back to the saved level while paused | If still paused, volume drops to silence, playback resumes, and it fades back up to the saved level |
 | Duck Volume | `duck` | Smooth fade down to a set level, 15% by default | Fade back to the exact volume you had |
 | Pause Media | `pause` | Presses the play pause media key if a chosen app is playing sound | Presses it again only if SILENTIVM paused and the app is still silent |
 
-Fade & Mute is the best pick for live streams and music, because live streams keep playing live while silent. Pause Media suits regular videos and songs you want to pick up where you left off. The media key goes to whichever app Windows treats as the current media app, so keep the chosen app as the one playing.
+Fade & Mute is the best pick for live streams and music, because live streams keep playing live while silent. Fade & Pause suits YouTube and music when a sudden pause feels abrupt. Pause Media suits regular videos and songs you want to pick up where you left off. The media key goes to whichever app Windows treats as the current media app, so keep the chosen app as the one playing.
 
 ## Supported apps
 
@@ -53,7 +54,7 @@ SILENTIVM is free and not code signed, so Windows may show a blue "Windows prote
 
 * **Status** shows if SILENTIVM is watching, in a raid, or disabled.
 * **Disable / Enable** turns raid audio control off or on.
-* **Raid Audio Mode** picks Fade & Mute, Duck Volume, or Pause Media.
+* **Raid Audio Mode** picks Fade & Mute, Fade & Pause, Duck Volume, or Pause Media.
 * **Duck Level** sets how loud ducked audio stays.
 * **Apps** picks which apps are controlled.
 * **Test** tries the current mode without waiting for a raid.
@@ -81,7 +82,7 @@ The tray icon dims while your audio is changed during a raid.
 | Setting | Meaning |
 | --- | --- |
 | `logsPath` | Custom Tarkov `Logs` folder. Leave empty to auto detect. |
-| `mode` | `fadeMute`, `duck`, or `pause`. |
+| `mode` | `fadeMute`, `fadePause`, `duck`, or `pause`. |
 | `duckPercent` | Volume kept in Duck Volume mode, from 0 to 100. |
 | `fadeMs` | Fade length in milliseconds. |
 | `targets` | Process names of the apps to control. |

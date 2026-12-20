@@ -56,6 +56,7 @@ namespace Silentivm
     class Config
     {
         public const string ModeFadeMute = "fadeMute";
+        public const string ModeFadePause = "fadePause";
         public const string ModeDuck = "duck";
         public const string ModePause = "pause";
 
@@ -89,6 +90,7 @@ namespace Silentivm
         {
             if (m == null) return ModeFadeMute;
             m = m.Trim().ToLowerInvariant().Replace("-", "").Replace("_", "").Replace(" ", "");
+            if (m == "fadepause") return ModeFadePause;
             if (m == "duck" || m == "duckvolume") return ModeDuck;
             if (m == "pause" || m == "pausemedia") return ModePause;
             return ModeFadeMute;
@@ -483,15 +485,15 @@ namespace Silentivm
                     }
                     if (procs.Count == 0 && Cfg != null) foreach (var p in KnownProcesses(Cfg)) procs.Add(p);
                     int n = 0;
-                    if (m == Config.ModePause)
+                    if (m == Config.ModePause || m == Config.ModeFadePause)
                     {
                         pausedByKey = key;
                         n = ResumePause(procs) ? 1 : 0;
                         pausedByKey = false; sawAudible = false;
                     }
-                    else
+                    if (m != Config.ModePause)
                     {
-                        bool wasMute = m != Config.ModeDuck;
+                        bool wasMute = m == Config.ModeFadeMute;
                         var vols = ids.Values.Where(x => x > 0.001f).ToList();
                         float fallback = rv > 0.001f ? rv : (vols.Count > 0 ? vols.Max() : 1f);
                         foreach (var s in Audio.Sessions(procs))
@@ -516,6 +518,7 @@ namespace Silentivm
                 if (Active) { if (!test) TestActive = false; return true; }
                 bool ok;
                 if (mode == Config.ModePause) ok = BeginPause(why);
+                else if (mode == Config.ModeFadePause) ok = BeginFadePause(why);
                 else ok = BeginVolume(why, mode == Config.ModeDuck);
                 if (ok) { Active = true; TestActive = test; ActiveMode = mode; Persist(); }
                 return ok;
@@ -571,6 +574,42 @@ namespace Silentivm
             return true;
         }
 
+        bool BeginFadePause(string why)
+        {
+            pausedByKey = false;
+            saved.Clear(); savedProcs.Clear();
+            foreach (var t in targets) savedProcs.Add(t);
+            var list = PlayingSessions();
+            sawAudible = list.Count > 0;
+            if (sawAudible) FadePauseNow(list, why);
+            else Log.W(why + ": no target app playing yet, watching for audio that starts during the raid");
+            return true;
+        }
+
+        List<Audio.Sess> PlayingSessions()
+        {
+            return Audio.Sessions(targets).Where(x => !x.Mute && x.Vol > 0.0005f && x.Peak > 0.0001f).ToList();
+        }
+
+        // Fade down, pause, then put the volume back so playback is at the normal level if the user resumes mid raid.
+        void FadePauseNow(List<Audio.Sess> list, string why)
+        {
+            foreach (var t in list) { saved[t.Id] = t.Vol; savedProcs.Add(t.Proc); }
+            refVol = list.Max(t => t.Vol);
+            pausedByKey = true;
+            ActiveMode = Config.ModeFadePause;
+            Persist();
+            int savedFade = fadeMs;
+            fadeMs = 600;
+            FadeTo(list.Select(x => new KeyValuePair<Audio.Sess, float>(x, 0f)).ToList(), list.ToDictionary(x => x.Id, x => x.Vol));
+            fadeMs = savedFade;
+            foreach (var t in list) { try { t.SetVol(0f); } catch { } }
+            MediaKeys.PlayPause();
+            Thread.Sleep(150);
+            foreach (var t in list) { try { t.SetVol(saved[t.Id]); } catch { } }
+            Log.W(why + ": faded out and paused " + list.Count + " session(s), volume restored to the saved level");
+        }
+
         // True when a target app is actually playing sound right now.
         static bool TargetPlaying(IEnumerable<string> procs)
         {
@@ -585,6 +624,15 @@ namespace Silentivm
                 if (!Active) return;
                 try
                 {
+                    if (ActiveMode == Config.ModeFadePause)
+                    {
+                        if (!pausedByKey && !sawAudible)
+                        {
+                            var playing = PlayingSessions();
+                            if (playing.Count > 0) { sawAudible = true; FadePauseNow(playing, "audio started during raid"); }
+                        }
+                        return;
+                    }
                     if (ActiveMode == Config.ModePause)
                     {
                         // If the target starts playing after the raid began, pause it once.
@@ -634,14 +682,18 @@ namespace Silentivm
                 if (!Active) { ClearPersist(); return; }
                 try
                 {
-                    if (ActiveMode == Config.ModePause)
+                    if (ActiveMode == Config.ModeFadePause)
+                    {
+                        Log.W(why + (ResumeFadePause(fade) ? ": resumed and faded back in" : ": nothing to resume"));
+                    }
+                    else if (ActiveMode == Config.ModePause)
                     {
                         bool resumed = ResumePause(savedProcs.Count > 0 ? savedProcs : new HashSet<string>(targets, StringComparer.OrdinalIgnoreCase));
                         Log.W(why + (resumed ? ": pressed the play/pause media key to resume" : ": nothing to resume"));
                     }
                     else
                     {
-                        bool wasMute = ActiveMode != Config.ModeDuck;
+                        bool wasMute = ActiveMode == Config.ModeFadeMute;
                         var procs = savedProcs.Count > 0 ? savedProcs : new HashSet<string>(targets, StringComparer.OrdinalIgnoreCase);
                         var restore = new List<KeyValuePair<Audio.Sess, float>>();
                         foreach (var s in Audio.Sessions(procs))
@@ -679,6 +731,40 @@ namespace Silentivm
             if (!pausedByKey) return false;
             if (TargetPlaying(procs)) return false;
             MediaKeys.PlayPause();
+            return true;
+        }
+
+        bool ResumeFadePause(bool fade)
+        {
+            var procs = savedProcs.Count > 0 ? savedProcs : new HashSet<string>(targets, StringComparer.OrdinalIgnoreCase);
+            var all = Audio.Sessions(procs);
+            // Put back any volume left low by an interrupted fade.
+            foreach (var x in all)
+            {
+                float v;
+                if (saved.TryGetValue(x.Id, out v) && !x.Mute && x.Vol < v - 0.005f && !(pausedByKey && fade)) { try { x.SetVol(v); } catch { } }
+            }
+            if (!pausedByKey || TargetPlaying(procs)) return false;
+            if (!fade)
+            {
+                MediaKeys.PlayPause();
+                return true;
+            }
+            var list = all.Where(x => !x.Mute).ToList();
+            var target = new Dictionary<string, float>();
+            foreach (var x in list)
+            {
+                float v;
+                target[x.Id] = saved.TryGetValue(x.Id, out v) ? v : (refVol > 0.001f ? refVol : 1f);
+                try { x.SetVol(0f); } catch { }
+            }
+            MediaKeys.PlayPause();
+            Thread.Sleep(150);
+            int savedFade = fadeMs;
+            fadeMs = 600;
+            FadeTo(list.Select(x => new KeyValuePair<Audio.Sess, float>(x, target[x.Id])).ToList(), list.ToDictionary(x => x.Id, x => 0f));
+            fadeMs = savedFade;
+            foreach (var x in list) { try { x.SetVol(target[x.Id]); } catch { } }
             return true;
         }
 
@@ -1007,6 +1093,7 @@ namespace Silentivm
         readonly ToolStripMenuItem miToggle = new ToolStripMenuItem("Disable");
         readonly ToolStripMenuItem miMode = new ToolStripMenuItem("Raid Audio Mode");
         readonly ToolStripMenuItem miFadeMute = new ToolStripMenuItem("Fade && Mute");
+        readonly ToolStripMenuItem miFadePause = new ToolStripMenuItem("Fade && Pause");
         readonly ToolStripMenuItem miDuck = new ToolStripMenuItem("Duck Volume");
         readonly ToolStripMenuItem miPause = new ToolStripMenuItem("Pause Media");
         readonly ToolStripMenuItem miDuckLevel = new ToolStripMenuItem("Duck Level");
@@ -1038,9 +1125,11 @@ namespace Silentivm
             miStatus.Enabled = false;
             miToggle.Click += (s, e) => ToggleEnabled();
             miFadeMute.Click += (s, e) => SetMode(Config.ModeFadeMute);
+            miFadePause.Click += (s, e) => SetMode(Config.ModeFadePause);
             miDuck.Click += (s, e) => SetMode(Config.ModeDuck);
             miPause.Click += (s, e) => SetMode(Config.ModePause);
             miMode.DropDownItems.Add(miFadeMute);
+            miMode.DropDownItems.Add(miFadePause);
             miMode.DropDownItems.Add(miDuck);
             miMode.DropDownItems.Add(miPause);
             foreach (int lvl in duckLevels)
@@ -1168,6 +1257,7 @@ namespace Silentivm
 
         static string ModeName(string m)
         {
+            if (m == Config.ModeFadePause) return "Fade & Pause";
             if (m == Config.ModeDuck) return "Duck Volume";
             if (m == Config.ModePause) return "Pause Media";
             return "Fade & Mute";
@@ -1191,12 +1281,13 @@ namespace Silentivm
         {
             string st = !cfg.enabled ? "Disabled"
                 : watcher.LogsRoot == null ? "Waiting for Tarkov logs"
-                : watcher.InRaid ? (audio.Active ? "In raid, audio " + (audio.ActiveMode == Config.ModePause ? "paused" : audio.ActiveMode == Config.ModeDuck ? "ducked" : "muted") : "In raid")
+                : watcher.InRaid ? (audio.Active ? "In raid, audio " + ((audio.ActiveMode == Config.ModePause || audio.ActiveMode == Config.ModeFadePause) ? "paused" : audio.ActiveMode == Config.ModeDuck ? "ducked" : "muted") : "In raid")
                 : "Watching, out of raid";
             if (audio.TestActive) st = "Test active";
             miStatus.Text = "Status: " + st;
             miToggle.Text = cfg.enabled ? "Disable" : "Enable";
             miFadeMute.Checked = cfg.mode == Config.ModeFadeMute;
+            miFadePause.Checked = cfg.mode == Config.ModeFadePause;
             miDuck.Checked = cfg.mode == Config.ModeDuck;
             miPause.Checked = cfg.mode == Config.ModePause;
             miMode.Text = "Raid Audio Mode: " + ModeName(cfg.mode);

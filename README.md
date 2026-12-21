@@ -6,7 +6,7 @@
 
 <p align="center">Automatic raid and match audio control for Escape from Tarkov and Escape from Tarkov: Arena. By AVGVSTVS.</p>
 
-SILENTIVM sits in your system tray and watches for Tarkov raids and Arena matches. When a raid starts, your browser or music app goes quiet. When the raid or match ends, by extract, death, or leaving, your audio comes back exactly the way it was. No more alt tabbing to mute YouTube or Spotify before the shooting starts.
+SILENTIVM sits in your system tray and watches for Tarkov raids and Arena matches. When a raid or match starts, your browser or music app goes quiet. When the raid ends, by extract, death, or leaving, or when an Arena match concludes, your audio comes back exactly the way it was. No more alt tabbing to mute YouTube or Spotify before the shooting starts.
 
 ## Why it is BattlEye safe
 
@@ -104,6 +104,12 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 The script uses the C# compiler included with .NET Framework 4.x on Windows 10 and 11, so Visual Studio is not needed. The result is `dist\SILENTIVM.exe` with the icon and a default `config.json` beside it.
 
+The log-signal checks (raid start and end, and Arena match end versus round changes) can be run the same way:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tests\run.ps1
+```
+
 ## Crash safety
 
 Before changing any audio, SILENTIVM saves the original state to `restore.state`. A small watchdog process waits in the background, and if SILENTIVM is killed or crashes mid raid, the watchdog puts your audio back.
@@ -111,8 +117,10 @@ Before changing any audio, SILENTIVM saves the original state to `restore.state`
 ## How raid detection works
 
 * Raid start: Tarkov writes `|application|GameStarted:` to its application log when the raid begins.
-* Raid end: Tarkov writes `GC mode switched to Enabled` when you leave the raid. This line also shows up in the menu and hideout, so it only counts while a raid is open.
-* Arena writes `|application|GameStarted:` when a match begins, and writes `ApplicationState: Idle` or `ApplicationState: Matching` to its lifecycle log when the match ends. Those two lines only count while a match is open.
+* Raid end: Tarkov writes `GC mode switched to Enabled` when you leave the raid. This line also shows up in the menu and hideout, so it only counts while a raid is open. Arena uses the same application-log start line, and those Escape from Tarkov rules are unchanged.
+* Arena match end: Arena writes `GameplayState: MatchEnd` to its lifecycle log when the overall match concludes. Audio comes back on that line, while the post-match screens are still up, instead of waiting until you load back into the main menu. `ApplicationState: Idle` still ends a match that never wrote `MatchEnd`, such as leaving to the menu. Both lines only count while a match is open.
+* Arena round changes do not restore audio. `GameplayState: Finished` is the end of one round in modes such as BlastGang and TeamFight. `ApplicationState: Matching` is the queue, and it can also appear between rounds of a reconnect. A death (`GameplayState: Dead`) does not end the match either.
+* Fade & Mute, Fade & Pause, Duck Volume, and Pause Media all restore on that single match-end signal. `silentivm.log` records the line that ended the match, for example `via GameplayState: MatchEnd`.
 * If the game closes or restarts during a raid or match, it is treated as ended.
 
 ## License

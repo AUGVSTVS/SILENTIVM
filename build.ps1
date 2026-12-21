@@ -15,6 +15,7 @@ if (-not (Test-Path $csc)) {
 }
 
 $src = Join-Path $root "src\SILENTIVM.cs"
+$signals = Join-Path $root "src\RaidSignals.cs"
 $icon = Join-Path $root "assets\silentium.ico"
 $iconDim = Join-Path $root "assets\silentium_dim.ico"
 $outDir = Join-Path $root "dist"
@@ -34,7 +35,7 @@ if ($running) {
     /resource:"$icon",silentium.ico `
     /resource:"$iconDim",silentium_dim.ico `
     /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll `
-    /out:"$out" "$src"
+    /out:"$out" "$src" "$signals"
 
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Build failed." -ForegroundColor Red

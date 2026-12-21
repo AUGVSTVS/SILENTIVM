@@ -1048,35 +1048,25 @@ namespace Silentivm
             return res;
         }
 
-        // Raid start: the game logs "|application|GameStarted:" when the raid begins.
-        // Raid end:   the game logs "GC mode switched to Enabled" when leaving the raid, counted only while in a raid
-        //             (the same line also appears in the menu and hideout).
-        // Returns 1 for raid start, -1 for raid end, 0 otherwise. Updates InRaid.
+        // Application log. Raid and Arena match start, and Escape from Tarkov raid end.
+        // Returns 1 for start, -1 for end, 0 otherwise. Updates InRaid.
         int Classify(string ln)
         {
-            if (ln.Length < 24 || !char.IsDigit(ln[0])) return 0;
-            if (ln.IndexOf("|application|GameStarted:", StringComparison.Ordinal) >= 0)
-            {
-                if (!InRaid) { InRaid = true; return 1; }
-                return 0;
-            }
-            if (InRaid && ln.IndexOf("GC mode switched to Enabled", StringComparison.Ordinal) >= 0) { InRaid = false; return -1; }
-            return 0;
+            bool inRaid = InRaid;
+            int c = RaidSignals.ClassifyApplication(ln, ref inRaid);
+            InRaid = inRaid;
+            return c;
         }
 
-        // Arena does not write "GC mode switched to Enabled" when a match ends. Its lifecycle log writes
-        // "ApplicationState: Idle" when returning to the menu, or "ApplicationState: Matching" when queueing
-        // the next match right away. Both count as match end, only while a match is open.
+        // Arena lifecycle log. Match end only, and only while a match is open.
+        // GameplayState: MatchEnd is the overall match. Round lines and the reconnect queue are ignored.
         int ClassifyLifecycle(string ln)
         {
-            if (!Arena || ln.Length < 24 || !char.IsDigit(ln[0])) return 0;
-            if (InRaid && ln.IndexOf("|lifecycle|ApplicationState:", StringComparison.Ordinal) >= 0 &&
-                (ln.TrimEnd().EndsWith("ApplicationState: Idle", StringComparison.Ordinal) || ln.TrimEnd().EndsWith("ApplicationState: Matching", StringComparison.Ordinal)))
-            {
-                InRaid = false;
-                return -1;
-            }
-            return 0;
+            if (!Arena) return 0;
+            bool inRaid = InRaid;
+            int c = RaidSignals.ClassifyArenaLifecycle(ln, ref inRaid);
+            InRaid = inRaid;
+            return c;
         }
 
         static string Ts(string ln) { return ln.Length >= 23 ? ln.Substring(0, 23) : ln; }
@@ -1144,7 +1134,15 @@ namespace Silentivm
             {
                 int c = e.Value ? ClassifyLifecycle(e.Key) : Classify(e.Key);
                 if (c == 1) { Log.W("RAID START at " + Ts(e.Key)); if (live && OnRaidStart != null) OnRaidStart(); }
-                else if (c == -1) { Log.W((Arena ? "MATCH END at " : "RAID END at ") + Ts(e.Key)); if (live && OnRaidEnd != null) OnRaidEnd(); }
+                else if (c == -1)
+                {
+                    // One end signal restores every audio mode. A second line (Idle after MatchEnd) must not fire again,
+                    // or Fade & Pause and Pause Media would press the media key twice.
+                    string via = e.Value ? RaidSignals.LifecycleMessage(e.Key) : "GC mode switched to Enabled";
+                    if (via == null) via = "log";
+                    Log.W((Arena ? "MATCH END at " : "RAID END at ") + Ts(e.Key) + " via " + via);
+                    if (live && OnRaidEnd != null) OnRaidEnd();
+                }
             }
 
             // If Tarkov closes during a raid, treat the raid as ended.
